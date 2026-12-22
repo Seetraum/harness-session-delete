@@ -184,7 +184,15 @@ function readCachedSessionFacts(cache, header) {
  * @param {string} sessionId
  * @returns {Promise<string|undefined>} resolved log path, or undefined.
  */
-async function resolveSessionLogPath(persistence, sessionId) {
+async function resolveSessionLogPath(persistence, sessionId, cache) {
+  // PERF: findLog walks EVERY project directory on each call, so
+  // one purge of N rows repeats that whole scan for every id it touches. The
+  // batch cache resolves each id once per request.
+  if (cache !== undefined && cache.has(sessionId)) return cache.get(sessionId);
+  const remember = (value) => {
+    if (cache !== undefined) cache.set(sessionId, value);
+    return value;
+  };
   // findLog is the AUTHORITATIVE resolver on older hosts: a returned path —
   // even when the file is already gone — means this session has a log
   // location (permanentlyDeleteSession then keeps the workspace slot); a
@@ -202,7 +210,7 @@ async function resolveSessionLogPath(persistence, sessionId) {
       const resolved = typeof found === 'string'
         ? found
         : (found?.currentPath ?? found?.sourcePath);
-      if (typeof resolved === 'string' && resolved) return resolved;
+      if (typeof resolved === 'string' && resolved) return remember(resolved);
     }
   } catch { /* fall through */ }
 
@@ -210,11 +218,11 @@ async function resolveSessionLogPath(persistence, sessionId) {
     if (typeof persistence?.locate === 'function') {
       const loc = persistence.locate({ id: sessionId });
       const candidate = loc?.path ?? (typeof loc === 'string' ? loc : undefined);
-      if (candidate && await fileExists(candidate)) return candidate;
+      if (candidate && await fileExists(candidate)) return remember(candidate);
     }
   } catch { /* fall through */ }
 
-  return scanSessionLogPath(sessionId);
+  return remember(await scanSessionLogPath(sessionId));
 }
 
 /** True when the path names a regular file on disk. */
@@ -637,19 +645,33 @@ function descendantId(value) {
  * recursively.
  * @returns {Promise<string[]>}
  */
-async function collectDescendantIds(ctx, persistence, sessionId) {
-  const query = ctx.get('sessionQuery');
-  if (typeof query?.traceSession === 'function') {
-    try {
-      const trace = await query.traceSession(sessionId);
-      if (Array.isArray(trace?.descendants)) {
-        const ids = trace.descendants.map(descendantId).filter((id) => id && id !== sessionId);
-        return [...new Set(ids)];
-      }
-    } catch { /* a partial lineage must not fail the delete: derive it below */ }
+async function collectDescendantIds(ctx, persistence, sessionId, sharedEntries) {
+  // PERF: with a batch index in hand, do NOT ask sessionQuery to
+  // trace. traceSession() calls this._corpus.listSessions() — the WHOLE corpus
+  // — on every single call, so it was the per-row cost (~0.4 s at 1.9k
+  // sessions) that still made a 300-row purge take minutes. The shared index
+  // already carries every parentSession link, so the walk below answers
+  // without touching the query service at all.
+  if (!(sharedEntries instanceof Map)) {
+    const query = ctx.get('sessionQuery');
+    if (typeof query?.traceSession === 'function') {
+      try {
+        const trace = await query.traceSession(sessionId);
+        if (Array.isArray(trace?.descendants)) {
+          const ids = trace.descendants.map(descendantId).filter((id) => id && id !== sessionId);
+          return [...new Set(ids)];
+        }
+      } catch { /* a partial lineage must not fail the delete: derive it below */ }
+    }
   }
 
-  const { entries } = await collectLineage(ctx, persistence);
+  // PERF: a shared index from the enclosing batch replaces the
+  // per-row walk. It can only ever be STALE by way of new sessions appearing
+  // mid-batch, which narrows this row's target set — it never widens it, so
+  // the worst case is one orphaned new session, never a wrong deletion.
+  const entries = sharedEntries instanceof Map
+    ? sharedEntries
+    : (await collectLineage(ctx, persistence)).entries;
   const childrenOf = new Map();
   for (const entry of entries.values()) {
     if (!entry.parentSession) continue;
@@ -792,8 +814,8 @@ async function detachFromWorkspaces(registry, sessionId) {
  * workspace slots. Failures propagate: the cascade reports them per id instead
  * of rolling back.
  */
-async function removeSessionArtifacts(ctx, persistence, projectionCache, registry, sessionId) {
-  const logPath = await resolveSessionLogPath(persistence, sessionId);
+async function removeSessionArtifacts(ctx, persistence, projectionCache, registry, sessionId, logPathCache) {
+  const logPath = await resolveSessionLogPath(persistence, sessionId, logPathCache);
   if (logPath) {
     try {
       const sessionDir = dirname(logPath);
@@ -828,9 +850,16 @@ async function purgeSessionRows(registry, sessionIds, excludeIds) {
   const kept = [];
   const failed = [];
   const errors = [];
+  // PERF: without this, EVERY row recomputes the full session
+  // lineage (a physical walk that decodes each session's zstd header) and
+  // re-resolves every log path through findLog (a full project-dir scan).
+  // At 173 rows x 1838 sessions that is ~320k header decodes in one request —
+  // the "delete all" hang. Both are now computed once per batch.
+  const shared = registry.__trashBatchScope?.() ?? undefined;
+  if (shared !== undefined && typeof shared.ready === 'function') await shared.ready();
   for (const sessionId of rows) {
     try {
-      const result = await registry.permanentlyDeleteSession(sessionId, { excludeIds: exclude });
+      const result = await registry.permanentlyDeleteSession(sessionId, { excludeIds: exclude, ...(shared === undefined ? {} : { batch: shared }) });
       deleted.push(...result.deleted);
       kept.push(...result.kept);
     } catch (error) {
@@ -840,6 +869,12 @@ async function purgeSessionRows(registry, sessionIds, excludeIds) {
       errors.push({ sessionId, code: error?.code ?? 'ERROR', message });
     }
   }
+  // PERF: drop the memoized lineage once the batch is done, so
+  // the next request sees the store as it is then. The invalidator lives in
+  // patchWorkspaceRegistry's closure, so this module-scope caller reaches it
+  // through the scope object it already holds.
+  try { if (typeof shared?.finish === 'function') await shared.finish(deleted); } catch { /* best effort */ }
+  try { shared?.invalidate?.(); } catch { /* best effort */ }
   return {
     deletedCount: deleted.length,
     keptCount: kept.length,
@@ -1025,6 +1060,56 @@ function patchWorkspaceRegistry(registry, ctx) {
     return true;
   });
 
+  // ── __trashBatchScope ─────────────────────────────────────────────
+  //
+  // PERF. The two costs that made a bulk purge hang are both
+  // O(rows x sessions): collectLineage() walks the store and decodes every
+  // session header, and resolveSessionLogPath() -> findLog() scans every
+  // project directory. Both answers are stable for the duration of one
+  // request, so one request builds them ONCE and hands them to every row.
+  //
+  // The lineage index is memoized until the batch asks for a fresh one, so
+  // back-to-back calls inside one purge pay for it once.
+  let batchEntries;
+  let batchEntriesPromise;
+  registry.__trashBatchScope = function __trashBatchScope() {
+    const logPaths = new Map();
+    // PERF: memoize the in-flight promise. Without this, the
+    // eager call below and purgeSessionRows' ready() await both started a
+    // collectLineage walk, so every request scanned the store twice.
+    const ensureEntries = () => {
+      if (batchEntries !== undefined) return Promise.resolve(batchEntries);
+      if (batchEntriesPromise === undefined) {
+        batchEntriesPromise = collectLineage(ctx, persistence)
+          .then((r) => { batchEntries = r.entries; return batchEntries; })
+          .catch(() => undefined)
+          .finally(() => { batchEntriesPromise = undefined; });
+      }
+      return batchEntriesPromise;
+    };
+    // Kick the lineage walk off immediately; purgeSessionRows awaits the SAME
+    // promise through ready(), so the walk runs exactly once per batch.
+    ensureEntries();
+    return {
+      logPaths,
+      get entries() { return batchEntries; },
+      ready: ensureEntries,
+      // purgeSessionRows is module-scope and cannot see this closure, so the
+      // scope hands its own invalidator out.
+      invalidate() { batchEntries = undefined; },
+      // PERF: per-row archived-slot surgery meant ONE state
+      // write + ONE broadcast per deleted session. The batch defers it to a
+      // single call for the whole request.
+      deferSlotPurge: true,
+      async finish(deletedIds) {
+        if (!Array.isArray(deletedIds) || deletedIds.length === 0) return false;
+        const changed = await purgeArchivedSlots(deletedIds);
+        if (changed) notifyArchivedSessionsChanged(ctx, registry.requireState?.()?.archivedSessionIds ?? []);
+        return changed;
+      },
+    };
+  };
+
   // ── permanentlyDeleteSession ──────────────────────────────────────
   //
   // A ROW, NOT AN ID (v0.5.0): a subagent session is a SIBLING directory of
@@ -1050,7 +1135,10 @@ function patchWorkspaceRegistry(registry, ctx) {
     }
 
     const exclude = new Set(normalizeSessionIds(options?.excludeIds));
-    const descendants = await collectDescendantIds(ctx, persistence, sessionId);
+    // PERF: a batch supplies ONE lineage index and ONE log-path
+    // cache, so a purge of N rows scans the store once instead of N times.
+    const batch = options?.batch;
+    const descendants = await collectDescendantIds(ctx, persistence, sessionId, batch?.entries);
 
     const running = descendants.filter((id) => isSessionLive(ctx, id)).sort();
     if (running.length > 0) {
@@ -1067,7 +1155,7 @@ function patchWorkspaceRegistry(registry, ctx) {
     let failure;
     for (const id of targets) {
       try {
-        await removeSessionArtifacts(ctx, persistence, projectionCache, registry, id);
+        await removeSessionArtifacts(ctx, persistence, projectionCache, registry, id, batch?.logPaths);
       } catch (error) {
         // NO ROLLBACK: the ids already removed stay removed, and the caller is
         // handed exactly which ones they were so its counts stay true.
@@ -1078,7 +1166,10 @@ function patchWorkspaceRegistry(registry, ctx) {
       deleted.push(id);
     }
 
-    if (await purgeArchivedSlots(deleted)) {
+    if (batch?.deferSlotPurge === true) {
+      // PERF: the whole batch purges its archived slots once,
+      // through the scope's finish(). See purgeSessionRows.
+    } else if (await purgeArchivedSlots(deleted)) {
       notifyArchivedSessionsChanged(ctx, registry.requireState?.()?.archivedSessionIds ?? []);
     }
     if (failure) throw failure;

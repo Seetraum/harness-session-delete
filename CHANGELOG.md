@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [English](CHANGELOG.md) | [中文](CHANGELOG.zh.md)
 
+## [0.5.1] - 2026-12-22
+
+### Fixed
+
+- **Bulk and cascade delete no longer hangs.** The lineage index and log-path
+  resolution are computed once per request instead of once per row, and the
+  archived-slot write and broadcast happen once per batch. Deleting hundreds of
+  sessions takes about a second instead of minutes.
+
 ## [0.5.0] - 2026-10-13
 
 ### Added
